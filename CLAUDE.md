@@ -1,8 +1,16 @@
 # CLAUDE.md — astream
 
-> `astream` is a placeholder name (the audio analog of `vstream`). Rename the
-> package before or during the planning phase if you prefer something else, and
-> update this file accordingly.
+> **Decisions resolved at bootstrap** (do not re-argue these):
+>
+> | Decision | Resolution |
+> |---|---|
+> | Package name | `astream` — kept, as the audio analog of `vstream`. |
+> | Transport backend | **GStreamer via PyGObject**, one backend for files + mic + RTSP. The `AudioBackend` seam stays strict so a pip-only PyAV/PortAudio backend remains addable without an API break. |
+> | Windowing API | **Constructor only** — `chunk_ms` / `overlap_ms` on `AudioStream`. `Reframer` is internal; there is no `.frames()` view. |
+> | VAD gate | **In scope, off by default** — `VADGate` protocol + `EnergyVAD` (numpy only, no new dependency). |
+> | Target platforms | **x86 first, Jetson-aware** — CI and Docker on x86; `numpy` never declared, no platform-detection code. A Jetson Dockerfile is deferred, not precluded. |
+> | Mic capture | GStreamer **`autoaudiosrc`** by default, overridable via `mic_element=` / `device=`. |
+> | Partial windows | Zero-padded and emitted at EOF (`partial=True`, `valid_samples`); **discarded** at a reconnect and counted into `gap_ms`. Chunk shape is always exactly `chunk_ms`. |
 
 ## What this project is
 
@@ -115,9 +123,9 @@ other:
   reconnect=True, ...)`** — capture from `rtsp://…`, a mic / `/dev/snd`, a file
   path, or an index. Iterate for chunks; reconnects itself for live sources. The
   `VideoStream` analog.
-  - **Windowing**: `chunk_ms=` / `overlap_ms=` (or a `.frames(window_ms=,
-    hop_ms=)` view — decide which in planning). Overlap-correct, no loss/dup at
-    boundaries or across reconnects.
+  - **Windowing**: `chunk_ms=` / `overlap_ms=` on the constructor (decided; no
+    `.frames()` view). Overlap-correct, no loss/dup at boundaries or across
+    reconnects.
   - **File-specific behavior**: `realtime=False` (default for files — emit as
     fast as the consumer takes them, for batch / ASR eval) vs. `realtime=True`
     (pace to wall-clock, to simulate a live feed for streaming-path tests). Clean
@@ -131,15 +139,16 @@ other:
 - **Health**: `StreamHealth`, `AggregateStreamHealth` — structured + printable.
   Audio-specific additions over the video version: measured sample rate, drift,
   and gap counts.
-- **(Optional, debated) a pluggable VAD gate** — inference-light,
-  framing-adjacent. Keep it **optional and off by default**; it is the one seam
-  reasonable people disagree on. Confirm in-scope vs. deferred during planning.
+- **A pluggable VAD gate** (`VADGate` protocol + `EnergyVAD`) — in scope,
+  **optional and off by default**, numpy-only. Gated chunks are counted as
+  `chunks_gated`, never as loss, and never mark the next chunk discontinuous.
+  Model-based VADs (silero, webrtcvad) satisfy the protocol from above the
+  boundary and are never dependencies here.
 
-## Transport backend — GStreamer (current lean; open for discussion)
+## Transport backend — GStreamer (decided)
 
-**Current lean: GStreamer via PyGObject (`gi`) as the single primary backend for
-v1.** Still open — confirm in the plan phase. The reasoning below is recorded so
-it isn't re-argued later. Note it is *not* "because `vstream` uses GStreamer" or
+**GStreamer via PyGObject (`gi`) is the single backend for v1.** The reasoning
+below is recorded so it isn't re-argued later. Note it is *not* "because `vstream` uses GStreamer" or
 "for hardware codecs" — those justifications don't survive a CPU-only audio
 package. GStreamer wins on reasons orthogonal to hardware acceleration.
 
@@ -230,7 +239,7 @@ file through one `cv2.VideoCapture`-style interface: **decode is decode**.
   audio plugin sets; `pip install -e ".[dev]"` pulls `numpy` + `pytest` + the
   mock backend for unit tests.
 - Target **x86 first**, keep the code **Jetson-aware** (no assumptions that break
-  under the Jetson GStreamer/numpy setup). Confirm target platforms in planning.
+  under the Jetson GStreamer/numpy setup). A Jetson Dockerfile is deferred.
 
 ## Testing — mock-first, mirroring vstream
 

@@ -1,0 +1,46 @@
+# Synthetic end-to-end stack: an RTSP server plus a generated audio source, so
+# the RTSP path is testable with no camera. The analog of vstream's MediaMTX
+# setup, minus the video.
+#
+#   docker compose -f docker/docker-compose.test.yaml up -d mediamtx source-audio
+#   docker compose -f docker/docker-compose.test.yaml run --rm app \
+#       python3 -m pytest tests/integration -q
+#
+# The app service points ASTREAM_RTSP_URL at the synthetic stream, which is
+# what un-skips the RTSP integration tests.
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    container_name: astream-mediamtx
+    ports:
+      - "8554:8554"
+    environment:
+      MTX_PROTOCOLS: tcp
+      MTX_LOGLEVEL: info
+
+  # A 440 Hz tone published as Opus — a compressed codec on purpose, so the
+  # decode half of the pipeline is exercised and not just the transport.
+  source-audio:
+    image: jrottenberg/ffmpeg:6-ubuntu
+    container_name: astream-source-audio
+    depends_on:
+      - mediamtx
+    restart: unless-stopped
+    command: >
+      -hide_banner -loglevel warning
+      -re -f lavfi -i "sine=frequency=440:sample_rate=48000"
+      -c:a libopus -b:a 32k -ac 1
+      -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/audio
+
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.test
+    image: astream:test
+    depends_on:
+      - mediamtx
+    environment:
+      ASTREAM_RTSP_URL: rtsp://mediamtx:8554/audio
+    volumes:
+      - ../:/app
+    command: ["python3", "-m", "pytest", "tests", "-q", "-m", "not hardware"]
