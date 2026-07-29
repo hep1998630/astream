@@ -41,11 +41,6 @@ COPY tests ./tests
 COPY examples ./examples
 
 # Fail the build rather than production if the audio plugins are missing.
-RUN python3 -c "\
-import gi; gi.require_version('Gst','1.0');\
-from gi.repository import Gst; Gst.init(None);\
-missing=[e for e in ('filesrc','decodebin','audioconvert','audioresample','appsink','rtspsrc','autoaudiosrc')\
-         if Gst.ElementFactory.find(e) is None];\
-raise SystemExit('missing GStreamer elements: %s' % missing) if missing else print('GStreamer OK', Gst.version_string())"
+RUN python3 -c "import sys, gi; gi.require_version('Gst','1.0'); from gi.repository import Gst; Gst.init(None); missing=[e for e in ('filesrc','decodebin','audioconvert','audioresample','appsink','rtspsrc','autoaudiosrc') if Gst.ElementFactory.find(e) is None]; sys.exit('missing GStreamer elements: %s' % missing) if missing else print('GStreamer OK', Gst.version_string())"
 
 CMD ["python3", "-m", "pytest", "tests", "-q", "-m", "not hardware"]
