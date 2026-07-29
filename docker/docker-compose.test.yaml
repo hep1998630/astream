@@ -41,6 +41,10 @@ services:
       - mediamtx
     environment:
       ASTREAM_RTSP_URL: rtsp://mediamtx:8554/audio
+      PULSE_SERVER: unix:/run/user/${HOST_UID}/pulse/native
+    profiles: ["mic"]      
     volumes:
       - ../:/app
+      - /run/user/${HOST_UID}/pulse/native:/run/user/${HOST_UID}/pulse/native
+      - ${HOME}/.config/pulse/cookie:/root/.config/pulse/cookie:ro
     command: ["python3", "-m", "pytest", "tests", "-q", "-m", "not hardware"]
