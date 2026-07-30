@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,9 +20,14 @@ from .types import AudioChunk, StreamState
 
 __all__ = ["AggregateStreamHealth", "StreamHealth"]
 
-#: Smoothing factor for the measured-rate EWMA. Low enough that a single odd
-#: interval doesn't move the number, high enough to track a real rate change.
-_RATE_ALPHA = 0.05
+#: Trailing window the measured rate is averaged over. Long enough to swallow
+#: transport jitter (a decoder handing over two buffers back to back), short
+#: enough to follow a real rate change within a couple of seconds.
+_RATE_WINDOW_S = 2.0
+
+#: Below this the window is too short to divide by: a hundred microseconds
+#: between two blocks says nothing about the capture clock.
+_RATE_MIN_SPAN_S = 0.25
 
 
 @dataclass
@@ -61,8 +67,15 @@ class StreamHealth:
     last_error_at: float | None = None
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
-    _last_block_monotonic: float | None = field(default=None, repr=False, compare=False)
     _opened_monotonic: float | None = field(default=None, repr=False, compare=False)
+
+    # measured-rate window: an anchor timestamp plus the blocks that landed
+    # after it, and their running sample total.
+    _rate_anchor: float | None = field(default=None, repr=False, compare=False)
+    _rate_blocks: deque[tuple[float, int]] = field(
+        default_factory=deque, repr=False, compare=False
+    )
+    _rate_samples: int = field(default=0, repr=False, compare=False)
 
     # ------------------------------------------------------------------
     # derived
@@ -108,21 +121,44 @@ class StreamHealth:
         Rate is measured from *received* samples, never from emitted chunks:
         with overlap, chunks share samples and would double count. Intervals
         that span a gap are skipped so a reconnect can't be mistaken for drift.
+
+        The estimate is samples over elapsed time across a trailing window, not
+        an average of per-block rates. Blocks do not arrive on a metronome — a
+        decoder routinely hands over two of them microseconds apart and then
+        stays quiet for twice as long — and ``n / dt`` is unbounded above while
+        it can only halve below, so averaging those ratios biases the rate
+        upwards without limit. Summing first is immune to how the same samples
+        were parcelled up.
         """
         with self._lock:
             self.samples_read += n_samples
-            last = self._last_block_monotonic
-            self._last_block_monotonic = monotonic_ts
-            if last is None or not contiguous:
+            if self._rate_anchor is None or not contiguous:
+                self._reset_rate_window(monotonic_ts)
                 return
-            dt = monotonic_ts - last
-            if dt <= 0:
-                return
-            instant = n_samples / dt
-            if self.measured_sample_rate <= 0:
-                self.measured_sample_rate = instant
-            else:
-                self.measured_sample_rate += _RATE_ALPHA * (instant - self.measured_sample_rate)
+
+            self._rate_blocks.append((monotonic_ts, n_samples))
+            self._rate_samples += n_samples
+            # Retire whatever has aged out, moving the anchor up with it. The
+            # block just appended can never be dropped, so the window keeps at
+            # least one interval.
+            while monotonic_ts - self._rate_blocks[0][0] >= _RATE_WINDOW_S:
+                ts, n = self._rate_blocks.popleft()
+                self._rate_anchor = ts
+                self._rate_samples -= n
+
+            span = monotonic_ts - self._rate_anchor
+            if span >= _RATE_MIN_SPAN_S:
+                self.measured_sample_rate = self._rate_samples / span
+
+    def _reset_rate_window(self, monotonic_ts: float) -> None:
+        """Start measuring again from ``monotonic_ts`` (caller holds the lock).
+
+        The last measured rate is kept: a gap invalidates the interval that
+        spans it, not what the clock was doing before it.
+        """
+        self._rate_anchor = monotonic_ts
+        self._rate_blocks.clear()
+        self._rate_samples = 0
 
     def record_chunk(self, chunk: AudioChunk) -> None:
         with self._lock:
@@ -158,7 +194,9 @@ class StreamHealth:
     def record_reconnect(self) -> None:
         with self._lock:
             self.reconnect_count += 1
-            self._last_block_monotonic = None
+            self._rate_anchor = None
+            self._rate_blocks.clear()
+            self._rate_samples = 0
 
     def record_error(self, exc: BaseException | str) -> None:
         with self._lock:
@@ -173,6 +211,9 @@ class StreamHealth:
         """A consistent, detached copy — safe to read while the stream runs."""
         with self._lock:
             clone = copy.copy(self)
+            # copy.copy leaves the window deque shared with the live object,
+            # which the reader thread keeps mutating.
+            clone._rate_blocks = deque(self._rate_blocks)
         clone._lock = threading.Lock()
         return clone
 
