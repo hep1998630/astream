@@ -3,16 +3,40 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
-from astream import StreamState
+from astream import AudioChunk, AudioStream, StreamState
 from astream.backends.mock import End, Fail, Gap, Tone
 from astream.clock import ManualClock, SystemClock
 
 from test_stream_lifecycle import mock_stream
 
 RATE = 16000
+
+
+def wait_until_terminal(stream: AudioStream, timeout: float = 10.0) -> None:
+    """Let the producer run to EOF without reading a thing.
+
+    The backpressure rules are about what the *producer* is allowed to do while
+    the consumer is away, so the tests for them must not consume concurrently:
+    a reader racing the producer makes the drop count a scheduling artifact.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if stream.state.is_terminal:
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"stream did not finish in {timeout}s (state={stream.state})")
+
+
+def drain(stream: AudioStream) -> list[AudioChunk]:
+    """Everything still queued, once the producer has stopped."""
+    chunks = []
+    while (chunk := stream.read(timeout=0.1)) is not None:
+        chunks.append(chunk)
+    return chunks
 
 
 def test_wall_and_monotonic_track_the_sample_index_without_gaps():
@@ -95,21 +119,25 @@ def test_health_survives_a_reconnect_and_serializes():
 def test_a_slow_consumer_of_a_live_source_loses_history_not_liveness():
     # Two chunks of room on a live source: the transport must never block on
     # the consumer, so the oldest audio goes.
+    #
+    # The consumer here is the slowest one there is — it reads nothing until
+    # the source has run dry. Racing a real reader against the producer would
+    # make the drop count a function of thread scheduling; this way the
+    # producer's freedom to run ahead is what is actually asserted.
     stream = mock_stream(
         [Tone(2.0), End()], queue_size=2, clock=SystemClock(), source_type="mic"
     )
     with stream:
-        first = stream.read(timeout=5.0)
-        while stream.state is not StreamState.EOF or stream.pending:
-            last = stream.read(timeout=5.0)
-            if last is None:
-                break
+        wait_until_terminal(stream)
+        drained = drain(stream)
 
     health = stream.health
-    assert first is not None
-    assert health.chunks_dropped > 0
-    assert health.samples_dropped > 0
     assert health.chunks_emitted == 20  # everything was produced
+    # A live source never waits, so all but a queueful of it went.
+    assert health.chunks_dropped == 18
+    assert health.samples_dropped == 18 * 1600
+    assert len(drained) == 2
+    assert [c.sample_index for c in drained] == [18 * 1600, 19 * 1600]  # the newest
 
 
 def test_a_file_waits_for_a_slow_consumer_instead_of_losing_audio():
@@ -132,13 +160,14 @@ def test_the_chunk_after_a_dropped_one_says_so():
         [Tone(1.0), End()], queue_size=1, clock=SystemClock(), source_type="mic"
     )
     with stream:
-        stream.read(timeout=5.0)  # let the producer run ahead and start dropping
-        while stream.state is not StreamState.EOF:
-            if stream.read(timeout=5.0) is None:
-                break
-        seen = []
-        while (chunk := stream.read(timeout=0.1)) is not None:
-            seen.append(chunk)
+        wait_until_terminal(stream)  # let the producer run ahead and start dropping
+        survivor = drain(stream)[-1]
 
-    assert stream.health.chunks_dropped > 0
-    assert stream.health.gap_count == stream.health.chunks_dropped
+    health = stream.health
+    assert health.chunks_dropped == 9
+    assert health.gap_count == health.chunks_dropped
+    assert health.total_gap_ms == pytest.approx(900.0)
+    # The hole is in front of whatever the consumer reads next, not silently
+    # behind it.
+    assert survivor.discontinuity
+    assert survivor.gap_ms == pytest.approx(100.0)

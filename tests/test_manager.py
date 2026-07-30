@@ -120,12 +120,18 @@ def test_a_raising_callback_is_counted_not_fatal():
 
 
 def test_the_shared_queue_drops_rather_than_blocks():
+    # Nothing reads the queue until the source is done — a full shared queue
+    # must cost the workers nothing but the oldest audio.
     with StreamManager(queue_size=2) as manager:
         manager.add("mock://a", name="a", backend=scripted([Tone(2.0), End()]), chunk_ms=100)
         _wait_until_done(manager, timeout=10.0)
         health = manager.aggregate_health()
+        pending = manager.pending
 
-    assert health.queue_drops > 0
+    emitted = health.streams["a"].chunks_emitted
+    assert emitted == 20  # the source ran to the end regardless
+    assert pending == 2  # never more than the queue holds
+    assert health.queue_drops == emitted - pending
     assert health.to_dict()["queue_drops"] == health.queue_drops
 
 
@@ -212,10 +218,17 @@ def test_invalid_manager_settings_are_refused():
 
 
 def _wait_until_done(manager, timeout: float = 10.0) -> None:
+    """Block until nothing more can arrive — without consuming anything.
+
+    Reading while waiting would race the workers, and for the backpressure
+    tests that turns "did the shared queue overflow?" into a question about
+    thread scheduling. ``_finished()`` is the predicate ``read()`` itself uses:
+    it waits for the workers, not just the sources, so a chunk still in flight
+    inside a worker is not mistaken for the end.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        streams = manager.streams.values()
-        if streams and all(s.state.is_terminal for s in streams):
+        if manager._finished():
             return
-        manager.read(timeout=0.05)
+        time.sleep(0.005)
     raise AssertionError("sources did not finish in time")

@@ -29,6 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Keep this list in step with docker/Dockerfile.test: the image is the
+      # real runtime, and a job that installs less than it tests less than it.
+      # gstreamer1.0-alsa is its own package — alsasrc is not in plugins-base.
       - name: Install GStreamer (from apt, never pip)
         run: |
           sudo apt-get update
@@ -36,6 +39,10 @@ jobs:
             python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav gstreamer1.0-tools
+            gstreamer1.0-libav gstreamer1.0-tools \
+            gstreamer1.0-alsa gstreamer1.0-pulseaudio
+      - name: Check the elements the pipeline is built from are present
+        run: |
+          python -c "import sys, gi; gi.require_version('Gst','1.0'); from gi.repository import Gst; Gst.init(None); missing=[e for e in ('filesrc','decodebin','audioconvert','audioresample','appsink','rtspsrc','autoaudiosrc','alsasrc') if Gst.ElementFactory.find(e) is None]; sys.exit('missing GStreamer elements: %s' % missing) if missing else print('GStreamer OK', Gst.version_string())"
       - run: pip install --break-system-packages -e ".[dev]"
       - run: python -m pytest tests -q -m "not hardware"
