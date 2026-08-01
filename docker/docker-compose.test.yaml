@@ -70,17 +70,26 @@ services:
     profiles: ["mic"]
     environment:
       PULSE_SERVER: unix:/run/user/${HOST_UID}/pulse/native
-      ASTREAM_MIC_DEVICE: ${ASTREAM_MIC_DEVICE:-}
+      ASTREAM_MIC_DEVICE: ${ASTREAM_MIC_DEVICE:-alsa_input.pci-0000_05_00.6.analog-stereo}
     volumes:
       - ../:/app
       - /run/user/${HOST_UID}/pulse/native:/run/user/${HOST_UID}/pulse/native
       - ${HOME}/.config/pulse/cookie:/root/.config/pulse/cookie:ro
-    # The guard runs inside the container, not at compose-parse time: a `${…:?}`
-    # here would fail every `docker compose config` even when the mic profile is
-    # inactive. `$$` escapes compose interpolation so the shell sees `$`.
-    entrypoint: ["/bin/sh", "-c"]
+    # The shell belongs in `command`, never in `entrypoint`. An entrypoint of
+    # ["/bin/sh","-c"] survives `docker compose run mic <your command>`, which
+    # then becomes `sh -c python3 examples/capture_mic.py --vad …` -- and `sh`
+    # takes only the *first* word as the script, so the rest become $0, $1, …
+    # and you silently get an interactive Python instead of your script. Keeping
+    # it here means an override replaces it outright:
+    #
+    #   docker compose … run --rm mic                      # this default
+    #   docker compose … run --rm mic python3 examples/capture_mic.py --vad …
+    #
+    # `$$` escapes compose interpolation so the *container's* shell sees `$`.
+    # Do not copy the `$$` into your own terminal — there it is the shell's PID.
     command:
-      - |
-        : "$${ASTREAM_MIC_DEVICE:?name a source from 'pactl list short sources' on the host}"
-        exec python3 examples/capture_mic.py \
-          --element pulsesrc --device "$$ASTREAM_MIC_DEVICE" --seconds 60
+      - "sh"
+      - "-c"
+      - >-
+        exec python3 examples/capture_mic.py
+        --element pulsesrc --device "$$ASTREAM_MIC_DEVICE" --seconds 60
