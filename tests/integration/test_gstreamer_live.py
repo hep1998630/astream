@@ -13,11 +13,19 @@ the hardware-marked test at the bottom.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 pytest.importorskip("gi", reason="PyGObject/GStreamer comes from the system image")
+
+import gi  # noqa: E402
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst  # noqa: E402
 
 from astream import AudioStream, StreamState  # noqa: E402
 from astream.backends.gstreamer import GStreamerBackend  # noqa: E402
@@ -27,6 +35,19 @@ from astream.types import SourceError  # noqa: E402
 pytestmark = pytest.mark.integration
 
 RTSP_URL = os.environ.get("ASTREAM_RTSP_URL")
+
+
+def _has_capture_device() -> bool:
+    """True when the kernel exposes at least one ALSA capture PCM.
+
+    This has to be checked *before* opening the stream, not handled after:
+    ``autoaudiosrc`` probes ``openalsrc`` (gstreamer1.0-plugins-bad), which
+    calls ``abort()`` when it cannot reach an audio server. That kills the
+    interpreter outright -- no exception, nothing for the stream's own error
+    handling to catch -- so on a device-less box (CI, a container without
+    ``/dev/snd``) the only way to fail politely is to never open at all.
+    """
+    return any(Path("/dev/snd").glob("pcmC*D*c"))
 
 
 def backend_for(source, **kwargs) -> GStreamerBackend:
@@ -76,6 +97,93 @@ class TestPipelineConstruction:
         assert config.gst_format == expected
 
 
+class TestAutodetectSafety:
+    """``autoaudiosrc``'s candidate list, which we prune by exactly one entry.
+
+    ``openalsrc`` passes autodetection's READY probe on a machine with no audio
+    hardware and then abort()s the process when capture starts — a SIGABRT on
+    the reader thread that no error handling can catch. Everything here is
+    about keeping it out of the running *without* damaging autodetection, which
+    is the whole reason the mic default is ``autoaudiosrc``.
+    """
+
+    def test_the_abort_prone_source_is_out_of_the_running(self):
+        backend_for("mic")  # constructing the backend runs _ensure_gst()
+        feature = Gst.Registry.get().lookup_feature("openalsrc")
+        if feature is None:
+            pytest.skip("openalsrc not installed (gstreamer1.0-plugins-bad)")
+        assert feature.get_rank() == Gst.Rank.NONE
+
+    def test_the_honest_candidates_keep_their_ranks(self):
+        # The fix must cost exactly one candidate. If this ever empties out,
+        # autoaudiosrc has nothing left to detect and the mic default is dead.
+        backend_for("mic")
+        registry = Gst.Registry.get()
+        survivors = {
+            name: feature.get_rank()
+            for name in ("pulsesrc", "alsasrc", "jackaudiosrc", "oss4src", "osssrc")
+            if (feature := registry.lookup_feature(name)) is not None
+        }
+        assert survivors, "no audio source elements at all — the image is broken"
+        assert all(rank > Gst.Rank.NONE for rank in survivors.values()), survivors
+
+    def test_naming_the_element_explicitly_still_overrides_us(self):
+        # Rank governs autodetection only; a by-name lookup ignores it, so the
+        # documented mic_element= escape hatch is unaffected.
+        element = backend_for("mic", mic_element="openalsrc")._make_source()
+        assert element.get_factory().get_name() == "openalsrc"
+
+    def test_a_synthetic_fallback_is_rejected_as_a_dead_source(self):
+        # autoaudiosrc answers "no usable source" by substituting audiotestsrc
+        # and playing happily. Constructed directly here so the assertion does
+        # not depend on the host having (or lacking) a capture device.
+        backend = backend_for("mic")
+        bin_ = Gst.Bin.new("fake-autoaudiosrc")
+        bin_.add(Gst.ElementFactory.make("audiotestsrc", "kid"))
+        backend._source = bin_
+
+        with pytest.raises(SourceError, match="synthetic audio"):
+            backend._reject_synthetic_fallback()
+
+    def test_a_real_selection_passes_the_same_check(self):
+        backend = backend_for("mic")
+        bin_ = Gst.Bin.new("real-autoaudiosrc")
+        bin_.add(Gst.ElementFactory.make("alsasrc", "kid"))
+        backend._source = bin_
+
+        backend._reject_synthetic_fallback()  # must not raise
+
+    def test_asking_for_a_test_source_on_purpose_is_allowed(self):
+        # Generating a signal deliberately is legitimate; only autodetection
+        # silently choosing one is not.
+        backend = backend_for("mic", mic_element="audiotestsrc")
+        backend._source = backend._make_source()
+
+        backend._reject_synthetic_fallback()  # must not raise
+
+    def test_an_operator_pinned_rank_wins_over_ours(self):
+        # GST_PLUGIN_FEATURE_RANK is GStreamer's own mechanism and an explicit
+        # choice; we must not quietly stomp it. Needs a fresh interpreter
+        # because Gst.init() and the demotion both happen once per process.
+        script = (
+            "from astream.backends.gstreamer import _ensure_gst;"
+            "_ensure_gst();"
+            "from gi.repository import Gst;"
+            "f = Gst.Registry.get().lookup_feature('openalsrc');"
+            "print('MISSING' if f is None else int(f.get_rank()))"
+        )
+        env = {**os.environ, "GST_PLUGIN_FEATURE_RANK": "openalsrc:129"}
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        assert out.returncode == 0, out.stderr
+        result = out.stdout.strip()
+        if result == "MISSING":
+            pytest.skip("openalsrc not installed (gstreamer1.0-plugins-bad)")
+        assert int(result) == 129
+
+
 @pytest.mark.skipif(not RTSP_URL, reason="set ASTREAM_RTSP_URL to run against a real server")
 def test_rtsp_audio_streams_and_reports_health():
     with AudioStream(RTSP_URL, chunk_ms=100, open_timeout=15.0) as stream:
@@ -111,9 +219,27 @@ def test_rtsp_reconnects_after_the_server_goes_away():
 
 
 @pytest.mark.hardware
+@pytest.mark.skipif(not _has_capture_device(), reason="no ALSA capture device")
 def test_a_real_microphone_produces_canonical_pcm():
-    """Manual: ``pytest -m hardware`` on a machine with a capture device."""
-    with AudioStream("mic", chunk_ms=100) as stream:
+    """Manual: ``pytest -m hardware`` on a machine with a capture device.
+
+    ``autoaudiosrc`` is the default, but it can only find a mic where a sound
+    server is reachable or ALSA's ``default`` device is the capture card. In a
+    container that is usually neither -- ``default`` resolves to card 0, which
+    on most machines is HDMI output with no capture at all -- so name the real
+    device when running this there::
+
+        ASTREAM_MIC_ELEMENT=alsasrc ASTREAM_MIC_DEVICE=plughw:2,0 \\
+            pytest tests/integration -m hardware
+
+    Assertions on dtype, shape and rate are all satisfied by a synthetic tone,
+    so this test cannot tell real capture from a generated one on its own. The
+    backend's fallback check is what makes it honest: it fails the open rather
+    than let ``audiotestsrc`` stand in for a microphone.
+    """
+    element = os.environ.get("ASTREAM_MIC_ELEMENT", "autoaudiosrc")
+    device = os.environ.get("ASTREAM_MIC_DEVICE") or None
+    with AudioStream("mic", chunk_ms=100, mic_element=element, device=device) as stream:
         chunks = [stream.read(timeout=10.0) for _ in range(10)]
 
     assert all(c is not None for c in chunks)
