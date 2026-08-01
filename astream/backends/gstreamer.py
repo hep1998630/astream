@@ -44,12 +44,67 @@ log = logging.getLogger("astream.pipeline")
 _init_lock = threading.Lock()
 _initialized = False
 
+#: Source elements that pass ``autoaudiosrc``'s probe and then kill the process.
+#:
+#: ``autoaudiosrc`` chooses a source by setting each ``Source/Audio`` factory to
+#: READY in rank order and keeping the first that succeeds. ``openalsrc`` ranks
+#: last, so it is only reached once pulsesrc/alsasrc/jackaudiosrc/oss4src have
+#: all failed — but it *passes* that probe on a machine with no audio hardware
+#: at all, so autodetection selects it. OpenAL Soft then calls ``abort()`` when
+#: capture actually starts.
+#:
+#: That is a SIGABRT from C on the reader thread: no exception, nothing for the
+#: stream's FAILED handling to catch, and it fires in exactly the no-device case
+#: the fallback chain exists to survive. The probe contract only works if
+#: candidates answer honestly, and this one does not.
+#:
+#: Demoting to rank NONE drops it from the candidate list. Autodetection is
+#: otherwise untouched — the honest candidates are still probed in order — and
+#: an explicit ``mic_element="openalsrc"`` still works, because looking a
+#: factory up by name ignores rank.
+_UNSAFE_AUTODETECT_SOURCES = ("openalsrc",)
+
+#: What ``autoaudiosrc`` substitutes when every real candidate fails its probe.
+#: It is a synthetic signal generator, so an absent microphone would otherwise
+#: look like a perfectly healthy stream. See ``_reject_synthetic_fallback``.
+_AUTODETECT_FALLBACK = "audiotestsrc"
+
+
+def _operator_ranked() -> frozenset[str]:
+    """Element names pinned through ``GST_PLUGIN_FEATURE_RANK``.
+
+    An explicit rank is a deliberate choice and outranks our default, so those
+    names are left exactly as GStreamer parsed them.
+    """
+    names = set()
+    for item in os.environ.get("GST_PLUGIN_FEATURE_RANK", "").split(","):
+        name, sep, _rank = item.partition(":")
+        if sep and name.strip():
+            names.add(name.strip())
+    return frozenset(names)
+
+
+def _demote_unsafe_sources() -> None:
+    """Take abort-on-capture sources out of ``autoaudiosrc``'s running."""
+    pinned = _operator_ranked()
+    registry = Gst.Registry.get()
+    for name in _UNSAFE_AUTODETECT_SOURCES:
+        if name in pinned:
+            log.debug("%s rank pinned via GST_PLUGIN_FEATURE_RANK, leaving it", name)
+            continue
+        feature = registry.lookup_feature(name)
+        if feature is None or feature.get_rank() == Gst.Rank.NONE:
+            continue
+        feature.set_rank(Gst.Rank.NONE)
+        log.debug("demoted %s to rank NONE (aborts instead of failing)", name)
+
 
 def _ensure_gst() -> None:
     global _initialized
     with _init_lock:
         if not _initialized:
             Gst.init(None)
+            _demote_unsafe_sources()
             _initialized = True
             log.debug("GStreamer %s initialized", Gst.version_string())
 
@@ -64,6 +119,7 @@ class GStreamerBackend(AudioBackend):
         self._appsink: Gst.Element | None = None
         self._convert: Gst.Element | None = None
         self._decodebin: Gst.Element | None = None
+        self._source: Gst.Element | None = None
         self._open = False
 
     # ------------------------------------------------------------------
@@ -95,14 +151,53 @@ class GStreamerBackend(AudioBackend):
             raise SourceError(
                 f"{describe(cfg.source)} did not start within {cfg.open_timeout}s"
             )
+        self._reject_synthetic_fallback()
         self._open = True
         log.debug("pipeline playing for %s", cfg.label)
+
+    def _reject_synthetic_fallback(self) -> None:
+        """Fail if autodetection quietly handed us a test-tone generator.
+
+        When no real candidate survives its probe, ``autoaudiosrc`` does not
+        fail — it substitutes ``audiotestsrc``. The pipeline then negotiates,
+        plays, and delivers perfectly well-formed *synthetic* audio.
+
+        For both consumers of this package that is the worst available
+        outcome. A missing microphone would report STREAMING with clean health
+        counters, no errors and no gaps, while the keyword spotter listens to a
+        generated tone forever. Silence that looks healthy is harder to notice
+        than a source that is plainly dead, so a mic that isn't there has to
+        read as a dead source.
+
+        Only autodetection is second-guessed: an explicit
+        ``mic_element="audiotestsrc"`` is a legitimate way to generate a test
+        signal and is left alone.
+        """
+        source = self._source
+        if source is None or self.config.mic_element == _AUTODETECT_FALLBACK:
+            return
+        if not isinstance(source, Gst.Bin):  # a concrete element, nothing to unwrap
+            return
+
+        iterator = source.iterate_elements()
+        while True:
+            result, element = iterator.next()
+            if result != Gst.IteratorResult.OK:
+                break
+            if element.get_factory().get_name() == _AUTODETECT_FALLBACK:
+                raise SourceError(
+                    f"{self.config.mic_element} found no usable audio source and fell "
+                    f"back to {_AUTODETECT_FALLBACK} (synthetic audio); no microphone "
+                    "is available. Check the capture device, or name one explicitly "
+                    "with mic_element=/device="
+                )
 
     def close(self) -> None:
         pipeline, self._pipeline = self._pipeline, None
         self._appsink = None
         self._convert = None
         self._decodebin = None
+        self._source = None
         self._open = False
         if pipeline is not None:
             pipeline.set_state(Gst.State.NULL)
@@ -178,6 +273,7 @@ class GStreamerBackend(AudioBackend):
 
         self._appsink = appsink
         self._convert = convert
+        self._source = source
 
         if cfg.kind is SourceKind.MIC:
             _link(source, convert)

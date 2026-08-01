@@ -4,7 +4,11 @@
 #
 #   docker compose -f docker/docker-compose.test.yaml up -d mediamtx source-audio
 #   docker compose -f docker/docker-compose.test.yaml run --rm app \
-#       python3 -m pytest tests/integration -q
+#       python3 -m pytest tests/integration -q -m "not hardware"
+#
+# Keep `-m "not hardware"`: the mic test opens `autoaudiosrc`, which probes
+# `openalsrc` and abort()s on a container with no /dev/snd -- a core dump, not
+# a test failure. (The test also skips itself when no capture device exists.)
 #
 # The app service points ASTREAM_RTSP_URL at the synthetic stream, which is
 # what un-skips the RTSP integration tests.
@@ -41,10 +45,42 @@ services:
       - mediamtx
     environment:
       ASTREAM_RTSP_URL: rtsp://mediamtx:8554/audio
+    volumes:
+      - ../:/app
+    command: ["python3", "-m", "pytest", "tests", "-q", "-m", "not hardware"]
+
+
+  # Microphone smoke test. Profile-gated, so it never starts during a normal
+  # `docker compose run --rm app` or in CI on a box with no sound card:
+  #
+  #   HOST_UID=$(id -u) ASTREAM_MIC_DEVICE=alsa_input.… \
+  #       docker compose -f docker/docker-compose.test.yaml \
+  #       --profile mic run --rm mic
+  #
+  # The device is named explicitly on purpose. `autoaudiosrc` resolves to
+  # `pulsesrc`, which captures the server's *default source* -- and on a
+  # PipeWire desktop that is often the speaker `.monitor` rather than a mic.
+  # The pipeline then runs perfectly and records pure silence: chunks flow,
+  # health looks healthy, and every RMS reads 0.0000. Naming the source makes
+  # that failure impossible instead of merely unlikely.
+  #
+  # List the candidates on the host with `pactl list short sources`.
+  mic:
+    image: astream:test
+    profiles: ["mic"]
+    environment:
       PULSE_SERVER: unix:/run/user/${HOST_UID}/pulse/native
-    profiles: ["mic"]      
+      ASTREAM_MIC_DEVICE: ${ASTREAM_MIC_DEVICE:-}
     volumes:
       - ../:/app
       - /run/user/${HOST_UID}/pulse/native:/run/user/${HOST_UID}/pulse/native
       - ${HOME}/.config/pulse/cookie:/root/.config/pulse/cookie:ro
-    command: ["python3", "-m", "pytest", "tests", "-q", "-m", "not hardware"]
+    # The guard runs inside the container, not at compose-parse time: a `${…:?}`
+    # here would fail every `docker compose config` even when the mic profile is
+    # inactive. `$$` escapes compose interpolation so the shell sees `$`.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        : "$${ASTREAM_MIC_DEVICE:?name a source from 'pactl list short sources' on the host}"
+        exec python3 examples/capture_mic.py \
+          --element pulsesrc --device "$$ASTREAM_MIC_DEVICE" --seconds 60
