@@ -38,16 +38,22 @@ RTSP_URL = os.environ.get("ASTREAM_RTSP_URL")
 
 
 def _has_capture_device() -> bool:
-    """True when the kernel exposes at least one ALSA capture PCM.
+    """True when *something* on this box could plausibly capture audio.
 
-    This has to be checked *before* opening the stream, not handled after:
-    ``autoaudiosrc`` probes ``openalsrc`` (gstreamer1.0-plugins-bad), which
-    calls ``abort()`` when it cannot reach an audio server. That kills the
-    interpreter outright -- no exception, nothing for the stream's own error
-    handling to catch -- so on a device-less box (CI, a container without
-    ``/dev/snd``) the only way to fail politely is to never open at all.
+    Either the kernel exposes an ALSA capture PCM, or a sound server is
+    reachable -- a container handed only the PulseAudio socket has no
+    ``/dev/snd`` at all and can still record perfectly well, so checking for
+    device nodes alone would skip a valid setup.
+
+    This is a pre-flight check rather than error handling because CI and
+    device-less containers should not attempt a capture they cannot satisfy.
     """
-    return any(Path("/dev/snd").glob("pcmC*D*c"))
+    if any(Path("/dev/snd").glob("pcmC*D*c")):
+        return True
+    if os.environ.get("PULSE_SERVER"):
+        return True
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return bool(runtime) and Path(runtime, "pulse", "native").exists()
 
 
 def backend_for(source, **kwargs) -> GStreamerBackend:
@@ -219,7 +225,9 @@ def test_rtsp_reconnects_after_the_server_goes_away():
 
 
 @pytest.mark.hardware
-@pytest.mark.skipif(not _has_capture_device(), reason="no ALSA capture device")
+@pytest.mark.skipif(
+    not _has_capture_device(), reason="no capture device and no sound server"
+)
 def test_a_real_microphone_produces_canonical_pcm():
     """Manual: ``pytest -m hardware`` on a machine with a capture device.
 
